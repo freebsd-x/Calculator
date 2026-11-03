@@ -195,11 +195,15 @@ int main(int /*argc*/, char** /*argv*/) {
     // Forward declarations
     static std::function<void()> rebuild_buttons;
     static std::function<void()> rebuild_history;
-    static std::function<void()> do_evaluate;
+    // commit = false: a live preview while typing (result only); true: "=" or
+    // Enter — the result also goes into the history and replaces the
+    // expression for chaining. Committing on every keystroke filled the
+    // history with each prefix typed ("1 = 1", "12 = 12", "12+3 = 15", …).
+    static std::function<void(bool commit)> do_evaluate;
     static std::function<void(const std::string&)> append;
 
     // ── Evaluate current expression ───────────────────────────────────────────
-    do_evaluate = []() {
+    do_evaluate = [](bool commit) {
         if (!expr_input) return;
         std::string expr = expr_input->text();
         if (expr.empty()) return;
@@ -245,7 +249,7 @@ int main(int /*argc*/, char** /*argv*/) {
         if (result_lbl) result_lbl->setText(res);
 
         // Add to history (skip error entries)
-        if (!res.starts_with("Error")) {
+        if (commit && !res.starts_with("Error")) {
             history.push_back(expr + " = " + res);
             if (history.size() > 50) history.erase(history.begin());
             rebuild_history();
@@ -482,14 +486,15 @@ int main(int /*argc*/, char** /*argv*/) {
                 else s = "-" + s;
                 expr_input->setText(s);
             }, op_bg),
-            mk("=",  [](){ do_evaluate(); }, eq_bg, 18.0f),
+            mk("=",  [](){ do_evaluate(true); }, eq_bg, 18.0f),
         }));
     };
 
     // ── Expression input ──────────────────────────────────────────────────────
     expr_input = std::make_shared<TextInputWidget>("");
     expr_input->setPlaceholder("Type an expression, or use the keys");
-    expr_input->setOnChanged([](const std::string&) { do_evaluate(); });
+    expr_input->setOnChanged([](const std::string&) { do_evaluate(false); });
+    expr_input->setOnSubmit([](const std::string&) { do_evaluate(true); });
 
     // ── Result display ────────────────────────────────────────────────────────
     result_lbl = std::make_shared<TextWidget>("0", 28.0f);
