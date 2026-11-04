@@ -246,7 +246,9 @@ int main(int /*argc*/, char** /*argv*/) {
             res = std::string("Error: ") + ex.what();
         }
 
-        if (result_lbl) result_lbl->setText(res);
+        // A half-typed expression ("12+") isn't an error yet: the preview keeps
+        // the last result, and only "=" / Enter reports it.
+        if (result_lbl && (commit || !res.starts_with("Error"))) result_lbl->setText(res);
 
         // Add to history (skip error entries)
         if (commit && !res.starts_with("Error")) {
@@ -265,6 +267,7 @@ int main(int /*argc*/, char** /*argv*/) {
         // If the current content is a plain number result (from prior eval),
         // clicking a function/operator continues; clicking a digit replaces.
         expr_input->setText(cur + tok);
+        do_evaluate(false);   // the live result, as when typing
     };
 
     // ── Rebuild history list ──────────────────────────────────────────────────
