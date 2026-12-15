@@ -333,6 +333,15 @@ int main(int /*argc*/, char** /*argv*/) {
             lbl->setColor(Color{0.92f, 0.92f, 0.92f, 1.0f});
             auto btn = std::make_shared<ButtonWidget>(lbl, std::move(action));
             btn->setBackgroundColor(bg);
+            // What a screen reader says for a key whose caption is a symbol.
+            static const std::pair<const char*, const char*> kSpoken[] = {
+                {"+", "plus"}, {"−", "minus"}, {"×", "times"}, {"÷", "divided by"},
+                {"=", "equals"}, {".", "point"}, {"%", "percent"}, {"(", "open bracket"},
+                {")", "close bracket"}, {"^", "to the power of"}, {"±", "plus or minus"},
+                {"√", "square root"}, {"⌫", "delete"}, {"π", "pi"}, {"x²", "squared"},
+                {"xⁿ", "to the power of n"}, {"C", "clear"}};
+            for (const auto& [cap, spoken] : kSpoken)
+                if (label == cap) btn->setAccessibilityLabel(spoken);
 
             btn->setPadding(0.0f);
             btn->setFlexGrow(1.0f);     // share the row's width; the row stretches it to its height
