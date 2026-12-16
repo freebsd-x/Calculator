@@ -1,603 +1,503 @@
-// Calculator.xapp — Scientific calculator for FreeBSD-X
-//
-// Features:
-//   • Proper infix expression parser with operator precedence
-//       (Shunting-yard / recursive-descent: +,-,*,/,^ with unary minus)
-//   • Scientific functions: sin, cos, tan, asin, acos, atan, ln, log,
-//       sqrt, abs, ceil, floor, exp  (deg/rad toggle)
-//   • Constants: π, e
-//   • Basic ↔ Scientific mode toggle (compact vs expanded button grid)
-//   • Scrollable calculation history sidebar; click entry to recall expression
-//   • Keyboard-driven input via TextInputWidget (Enter=evaluate, Esc=clear)
-//   • Button grid appends to expression field — both mouse and keyboard work
+// Calculator — sums, functions, whole numbers as programs have them, and units.
+// What's worked out is in maths.h; this is the window.
 
-#include "xkit/widget.h"
-#include "xkit/application.h"
-#include "xkit/xbus_client.h"
+#include "maths.h"
 #include "shared/protocol.h"
+#include "xkit/app_settings.h"
+#include "xkit/application.h"
+#include "xkit/clipboard.h"
+#include "xkit/element.h"
+#include "xkit/widget.h"
+#include "xkit/xbus_client.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <map>
 #include <memory>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
-#include <cstring>
-#include <cmath>
-#include <cctype>
-#include <stdexcept>
-#include <algorithm>
-#include <functional>
-#include <sstream>
-#include <iomanip>
 
 using namespace fbx::xkit;
 using namespace fbx::shared;
 
-// ─── Expression Parser ────────────────────────────────────────────────────────
-// Recursive descent: handles +,-,*,/,^ (right-assoc), unary -, parentheses,
-// named functions, and constants π / e.
-
 namespace {
 
-struct Parser {
-    const char* p;
-    bool deg_mode; // true = trig args in degrees
+using Widgets = std::vector<std::shared_ptr<Widget>>;
+constexpr Color kText{0.94f, 0.95f, 0.98f, 1.0f}, kDim{0.6f, 0.64f, 0.73f, 1.0f}, kKey{0.19f, 0.2f, 0.24f, 1.0f}, kSign{0.25f, 0.27f, 0.34f, 1.0f}, kFunction{0.16f, 0.2f, 0.29f, 1.0f},
+                kEquals{0.2f, 0.36f, 0.66f, 1.0f}, kClear{0.36f, 0.17f, 0.18f, 1.0f}, kBack{0.08f, 0.1f, 0.14f, 1.0f}, kCard{0.12f, 0.14f, 0.2f, 1.0f};
+constexpr size_t kKept = 40;                               // sums remembered
 
-    void skip() { while (*p == ' ' || *p == '\t') ++p; }
+enum Mode { kBasic, kScientific, kProgrammer, kUnits };
 
-    double number() {
-        skip();
-        char* end;
-        double v = std::strtod(p, &end);
-        if (end == p) throw std::runtime_error("expected number");
-        p = end;
-        return v;
+class Calculator {
+public:
+    std::shared_ptr<Widget> build() {
+        modes_ = std::make_shared<SegmentedControlWidget>(std::vector<std::string>{"Basic", "Scientific", "Programmer", "Units"}, 0, [this](int m) {
+            mode_ = m;
+            AppSettings::save("mode", std::to_string(m));
+            answered_ = false;
+            show();
+        }, 104.0f);
+        input_ = std::make_shared<TextInputWidget>("");
+        input_->setPlaceholder("Type a sum, or use the keys");
+        input_->setAccessibilityLabel("The sum");
+        input_->setFontSize(18.0f);
+        input_->setOnChanged([this](const std::string& s) {
+            // A digit typed right after a result begins another sum, as with the keys.
+            const bool another = std::exchange(answered_, false) && s.size() == last_shown_.size() + 1 && s.starts_with(last_shown_) && s.back() >= '0' && s.back() <= '9';
+            if (another) input_->setText(s.substr(s.size() - 1));
+            preview();
+        });
+        input_->setOnSubmit([this](const std::string&) { equals(); });
+        input_->setAutofocus(true);
+        field(input_);
+        result_ = label("0", 34.0f, kText, 300);
+        note_ = label("", 12.0f, kDim);
+        auto top = std::make_shared<FlexColumn>(Widgets{});
+        top->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+        top->setGap(10);
+        top->setPadding(12);
+        top->setBackgroundColor(kCard);
+        display_ = top;
+
+        keys_ = std::make_shared<FlexColumn>();
+        keys_->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+        keys_->setPadding(10);
+        keys_->setGap(6);
+        keys_->setFlexGrow(1.0f);
+        left_ = std::make_shared<FlexColumn>(Widgets{top, keys_});
+        left_->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+        left_->setFlexGrow(1.0f);
+
+        past_ = std::make_shared<FlexColumn>();
+        past_->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+        past_->setPadding(10);
+        past_->setGap(4);
+        past_scroll_ = std::make_shared<ScrollViewWidget>(past_);
+        past_scroll_->setFixedSize(230.0f * textScale(), 0);
+        root_ = std::make_shared<FlexRow>(Widgets{});
+        root_->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+        root_->setFlexGrow(1.0f);
+        auto bar = line({modes_, std::make_shared<Spacer>(1, 1, true)});
+        bar->setPadding(12);
+        bar->setBackgroundColor(kCard);
+        auto whole = std::make_shared<FlexColumn>(Widgets{bar, root_});
+        whole->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+        whole->setBackgroundColor(kBack);
+
+        amount_ = std::make_shared<TextInputWidget>("1");
+        amount_->setAccessibilityLabel("How much");
+        amount_->setFontSize(20.0f);
+        field(amount_);
+        amount_->setOnChanged([this](const std::string&) { XApplication::post([this] { units(); }); });
+        amount_->setOnSubmit([this](const std::string&) { XApplication::post([this] { units(); }); });
+        show();
+        fillPast();
+        return whole;
     }
 
-    // Try to consume a string (case-insensitive)
-    bool tryWord(const char* w) {
-        skip();
-        size_t n = std::strlen(w);
-        if (strncasecmp(p, w, n) == 0 && !std::isalnum((unsigned char)p[n])) {
-            p += n;
-            return true;
+    void start() {
+        XApplication::setTitle("Calculator");
+        AppSettings::load("mode", [this](const std::string& v) {
+            const int m = std::atoi(v.c_str());
+            if (m < kBasic || m > kUnits) return;
+            mode_ = m;
+            modes_->setSelected(m);
+            show();
+        });
+        AppSettings::load("angle", [this](const std::string& v) { degrees_ = v != "rad"; show(); });
+        AppSettings::load("base", [this](const std::string& v) {
+            const int b = std::atoi(v.c_str());
+            if (b == 2 || b == 8 || b == 10 || b == 16) { base_ = b; show(); }
+        });
+        AppSettings::load("units", [this](const std::string& v) {
+            int k = 0, a = 0, b = 0;
+            const auto& all = maths::kinds();
+            if (std::sscanf(v.c_str(), "%d %d %d", &k, &a, &b) != 3 || k < 0 || k >= static_cast<int>(all.size())) return;
+            const int n = static_cast<int>(all[static_cast<size_t>(k)].units.size());
+            if (a < 0 || b < 0 || a >= n || b >= n) return;
+            kind_ = k, from_ = a, to_ = b;
+            show();
+        });
+        for (size_t i = 0; i < kKept; ++i)                  // "<which>|2+2 = 4", each in a place that comes round again
+            AppSettings::load("sum" + std::to_string(i), [this](const std::string& v) {
+                char* end = nullptr;
+                const long n = std::strtol(v.c_str(), &end, 10);
+                if (n <= 0 || *end != '|' || std::string(end).find(" = ") == std::string::npos) return;
+                past_sums_[n] = end + 1;
+                XApplication::post([this] { fillPast(); });
+            });
+    }
+
+    // Esc empties the sum.
+    bool key(const InputMessage& e) {
+        if (e.type_ != InputEventType::KeyPress || e.value_b_ == 0 || e.value_a_ != 1 || mode_ == kUnits || input_->text().empty()) return false;
+        clear();
+        return true;
+    }
+
+private:
+    static std::shared_ptr<TextWidget> label(const std::string& s, float size, Color c, uint32_t weight = 400) {
+        auto t = std::make_shared<TextWidget>(s, size);
+        t->setColor(c);
+        t->setFontWeight(weight);
+        return t;
+    }
+    static std::shared_ptr<ButtonWidget> key(const std::string& cap, std::function<void()> f, Color back = kKey, float size = 16.0f) {
+        auto b = std::make_shared<ButtonWidget>(label(cap, size, kText), std::move(f));
+        b->setBackgroundColor(back);
+        b->setBorderRadius(8);
+        b->setPadding(0);
+        b->setFlexGrow(1.0f);
+        b->setFlexBasis(0);
+        // What a screen reader says for one whose caption is a sign.
+        static const std::map<std::string, const char*> kSpoken{
+            {"+", "plus"}, {"−", "minus"}, {"×", "times"}, {"÷", "divided by"}, {"=", "equals"}, {".", "point"}, {"%", "percent"}, {"(", "open bracket"}, {")", "close bracket"},
+            {"xⁿ", "to the power of"}, {"±", "plus or minus"}, {"√", "square root"}, {"⌫", "delete"}, {"π", "pi"}, {"x²", "squared"}, {"n!", "factorial"}, {"C", "clear"}, {"<<", "shift left"}, {">>", "shift right"}};
+        if (const auto it = kSpoken.find(cap); it != kSpoken.end()) b->setAccessibilityLabel(it->second);
+        return b;
+    }
+    // As wide as its caption, beside other things.
+    static void small(const std::shared_ptr<ButtonWidget>& b) {
+        b->setFlexGrow(0);
+        b->setFlexBasis(-1);
+        b->setPadding(9);
+    }
+    static void field(const std::shared_ptr<TextInputWidget>& f) {
+        f->setPadding(8);
+        f->setBackgroundColor({0.16f, 0.19f, 0.26f, 1.0f});
+        f->setBorderRadius(8);
+    }
+    void row(Widgets in) {
+        auto r = std::make_shared<FlexRow>(std::move(in));
+        r->setGap(6);
+        r->setFlexGrow(1.0f);
+        r->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+        keys_->addChild(r);
+    }
+    std::shared_ptr<ButtonWidget> types(const std::string& cap, const std::string& what, Color back = kKey) { return key(cap, [this, what] { add(what); }, back, cap.size() > 4 ? 13.0f : 16.0f); }
+    std::shared_ptr<ButtonWidget> types(const std::string& cap, Color back = kKey) { return types(cap, cap, back); }
+    void note(const std::string& s) { note_->setText(s); XApplication::requestFrame(); }
+
+    // ── The sum ──────────────────────────────────────────────────────────────
+
+    void add(const std::string& what) {
+        std::string s = input_->text();
+        // A power of a result below zero is of all of it: (−4)².
+        if (answered_ && s.starts_with('-') && (what.starts_with('^') || what == "!")) s = "(" + s + ")";
+        // A digit after a result begins another sum.
+        if (answered_ && !what.empty() && ((what[0] >= '0' && what[0] <= '9') || what == ".")) s.clear();
+        answered_ = false;
+        input_->setText(s + what);
+        preview();
+    }
+    void back() {
+        std::string s = input_->text();
+        while (!s.empty() && (static_cast<unsigned char>(s.back()) & 0xC0) == 0x80) s.pop_back();
+        if (!s.empty()) s.pop_back();
+        answered_ = false;
+        input_->setText(s);
+        preview();
+    }
+    void clear() {
+        input_->setText("");
+        answered_ = false;
+        result_->setText("0");
+        note("");
+        if (mode_ == kProgrammer) bases(0);
+    }
+    void turn() {
+        std::string s = input_->text();
+        if (s.starts_with('-')) s.erase(0, 1);
+        else s.insert(0, "-");
+        input_->setText(s);
+        preview();
+    }
+
+    struct Result { std::string shown, error; bool unfinished = false; long double value = 0; int64_t whole = 0; };
+    Result workOut() const {
+        if (mode_ == kProgrammer) {
+            const auto w = maths::evaluateWhole(input_->text(), base_);
+            return {maths::inBase(w.value, base_), w.error, w.unfinished, 0, w.value};
         }
-        return false;
+        const auto a = maths::evaluate(input_->text(), {degrees_, last_shown_, last_});
+        return {maths::shown(a.value), a.error, a.unfinished, a.value, 0};
+    }
+    // While typing: the answer so far. What isn't a sum yet leaves the one before.
+    void preview() {
+        if (input_->text().empty()) { result_->setText("0"); note(""); if (mode_ == kProgrammer) bases(0); return; }
+        const Result r = workOut();
+        if (r.error.empty()) { result_->setText(r.shown); if (mode_ == kProgrammer) bases(r.whole); }
+        note(r.error.empty() || r.unfinished ? "" : r.error);
+    }
+    void equals() {
+        const std::string sum = input_->text();
+        if (sum.find_first_not_of(' ') == std::string::npos) return;
+        const Result r = workOut();
+        if (!r.error.empty()) { note(r.error); return; }
+        result_->setText(r.shown);
+        note("");
+        if (sum != r.shown) keep(sum + " = " + r.shown);
+        last_shown_ = r.shown;
+        last_ = r.value;
+        input_->setText(r.shown);
+        answered_ = true;
+        if (mode_ == kProgrammer) bases(r.whole);
+    }
+    [[nodiscard]] std::string copied() const { return mode_ == kUnits ? converted_ : result_->text(); }
+
+    // ── What was worked out before ───────────────────────────────────────────
+
+    void keep(const std::string& line) {
+        const long n = past_sums_.empty() ? 1 : past_sums_.rbegin()->first + 1;
+        past_sums_[n] = line;
+        while (past_sums_.size() > kKept) past_sums_.erase(past_sums_.begin());
+        if (line.size() <= 200) AppSettings::save("sum" + std::to_string(static_cast<size_t>(n) % kKept), std::to_string(n) + "|" + line);
+        fillPast();
+    }
+    void fillPast() {
+        past_->clearChildren();
+        auto head = std::make_shared<FlexRow>(Widgets{label("History", 13.0f, kDim, 600), std::make_shared<Spacer>(1, 1, true)});
+        head->setCrossAxisAlignment(CrossAxisAlignment::Center);
+        head->setPadding(4);
+        if (!past_sums_.empty()) {
+            auto none = std::make_shared<ButtonWidget>(label("Clear", 12.0f, kDim), [this] {
+                XApplication::post([this] {
+                    for (const auto& [n, line] : past_sums_) AppSettings::save("sum" + std::to_string(static_cast<size_t>(n) % kKept), "");
+                    past_sums_.clear();
+                    fillPast();
+                });
+            });
+            none->setAccessibilityLabel("Clear the history");
+            none->setPadding(6);
+            none->setBackgroundColor(kKey);
+            none->setBorderRadius(6);
+            head->addChild(none);
+        }
+        past_->addChild(head);
+        if (past_sums_.empty()) past_->addChild(label("What you work out is kept here.", 12.0f, kDim));
+        for (auto it = past_sums_.rbegin(); it != past_sums_.rend(); ++it) {
+            const std::string& line = it->second;
+            auto b = std::make_shared<ButtonWidget>(line_of(line), [this, sum = line.substr(0, line.rfind(" = "))] {
+                if (mode_ == kUnits) return;
+                answered_ = false;
+                input_->setText(sum);
+                preview();
+            });
+            b->setPadding(8);
+            b->setBackgroundColor(kCard);
+            b->setBorderRadius(6);
+            past_->addChild(b);
+        }
+        XApplication::requestFrame();
     }
 
-    double expr();    // additive
-    double term();    // multiplicative
-    double power();   // ^ right-assoc
-    double unary();   // unary -
-    double primary(); // number | (expr) | func(expr) | const
+    // ── The keys ─────────────────────────────────────────────────────────────
 
-    double toRad(double x) { return deg_mode ? x * M_PI / 180.0 : x; }
-    double fromRad(double x) { return deg_mode ? x * 180.0 / M_PI : x; }
+    void show() {
+        keys_->clearChildren();
+        display_->clearChildren();
+        if (mode_ != kUnits) {
+            display_->addChild(input_);
+            display_->addChild(answerRow());
+        }
+        display_->setPadding(mode_ == kUnits ? 0.0f : 12.0f);
+        root_->clearChildren();
+        root_->addChild(left_);
+        if (mode_ != kUnits) root_->addChild(past_scroll_);
+        if (mode_ == kUnits) units();
+        else if (mode_ == kProgrammer) programmer();
+        else numbers();
+        if (mode_ != kUnits) preview();
+        XApplication::requestFrame();
+    }
+    std::shared_ptr<Widget> answerRow() {
+        auto copy = key("Copy", [this] { Clipboard::setString(*XApplication::getBus(), copied()); note("Copied"); }, kSign, 13.0f);
+        small(copy);
+        copy->setAccessibilityLabel("Copy the result");
+        auto r = std::make_shared<FlexRow>(Widgets{result_, std::make_shared<Spacer>(1, 1, true), note_, copy});
+        r->setCrossAxisAlignment(CrossAxisAlignment::Center);
+        r->setGap(10);
+        return r;
+    }
+    void numbers() {
+        const bool more = mode_ == kScientific;
+        if (more) {
+            row({types("sin", "sin(", kFunction), types("cos", "cos(", kFunction), types("tan", "tan(", kFunction), types("ln", "ln(", kFunction), types("log", "log(", kFunction),
+                 key(degrees_ ? "Degrees" : "Radians", [this] {
+                     XApplication::post([this] { degrees_ = !degrees_; AppSettings::save("angle", degrees_ ? "deg" : "rad"); show(); });
+                 }, kSign, 12.0f)});
+            row({types("asin", "asin(", kFunction), types("acos", "acos(", kFunction), types("atan", "atan(", kFunction), types("exp", "exp(", kFunction), types("n!", "!", kFunction), types("mod", " mod ", kSign)});
+            row({types("π", kFunction), types("e", kFunction), types("√", "√(", kFunction), types("x²", "^2", kFunction), types("xⁿ", "^", kFunction), types("1/x", "^-1", kFunction)});
+        }
+        auto clear_key = key("C", [this] { clear(); }, kClear);
+        auto back_key = key("⌫", [this] { back(); }, kSign);
+        row({clear_key, types("(", kSign), types(")", kSign), types("%", kSign), back_key});
+        row({types("7"), types("8"), types("9"), types("÷", "/", kSign), more ? types("^", kSign) : types("√", "√(", kSign)});
+        row({types("4"), types("5"), types("6"), types("×", "*", kSign), types("x²", "^2", kSign)});
+        row({types("1"), types("2"), types("3"), types("−", "-", kSign), key("±", [this] { turn(); }, kSign)});
+        auto zero = types("0");
+        zero->setFlexGrow(2.0f);
+        zero->setFlexBasis(6);
+        row({zero, types("."), types("+", kSign), key("=", [this] { equals(); }, kEquals, 20.0f)});
+    }
+
+    void programmer() {
+        auto list = std::make_shared<FlexColumn>();
+        list->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+        list->setGap(3);
+        base_rows_.clear();
+        for (const auto& [name, base] : {std::pair{"Hexadecimal", 16}, std::pair{"Decimal", 10}, std::pair{"Octal", 8}, std::pair{"Binary", 2}}) {
+            auto value = label("0", 13.0f, kText);
+            value->setFontFamily("monospace");
+            base_rows_[base] = value;
+            auto n = std::make_shared<FlexRow>(Widgets{label(name, 12.0f, kDim)});
+            n->setFixedSize(92.0f * textScale(), 0);
+            auto in = std::make_shared<FlexRow>(Widgets{n, value, std::make_shared<Spacer>(1, 1, true)});
+            auto b = std::make_shared<ButtonWidget>(in, [this, base = base] {
+                XApplication::post([this, base] {               // the sum goes on in that one
+                    const auto w = maths::evaluateWhole(input_->text(), base_);
+                    if (w.error.empty() && !input_->text().empty()) input_->setText(maths::inBase(w.value, base));
+                    base_ = base;
+                    answered_ = false;
+                    AppSettings::save("base", std::to_string(base));
+                    show();
+                });
+            });
+            b->setPadding(6);
+            b->setBorderRadius(6);
+            b->setBackgroundColor(base == base_ ? kEquals : kCard);
+            b->setAccessibilityLabel(std::string(name) + (base == base_ ? ", typed in" : ""));
+            list->addChild(b);
+        }
+        keys_->addChild(list);
+        // Keys that aren't digits in this base are dim and do nothing.
+        auto d = [this](const std::string& c) {
+            const int v = c[0] <= '9' ? c[0] - '0' : c[0] - 'A' + 10;
+            if (v < base_) return types(c);
+            auto b = key(c, [] {}, kBack);
+            std::static_pointer_cast<TextWidget>(b->child())->setColor({0.32f, 0.34f, 0.4f, 1.0f});
+            return b;
+        };
+        row({types("and", " and ", kFunction), types("or", " or ", kFunction), types("xor", " xor ", kFunction), types("not", " not ", kFunction), types("<<", " << ", kFunction), types(">>", " >> ", kFunction)});
+        row({d("A"), d("B"), d("7"), d("8"), d("9"), types("÷", "/", kSign)});
+        row({d("C"), d("D"), d("4"), d("5"), d("6"), types("×", "*", kSign)});
+        row({d("E"), d("F"), d("1"), d("2"), d("3"), types("−", "-", kSign)});
+        auto clear_key = key("Clear", [this] { clear(); }, kClear, 13.0f);
+        auto back_key = key("⌫", [this] { back(); }, kSign);
+        row({clear_key, back_key, types("%", kSign), d("0"), types("+", kSign), key("=", [this] { equals(); }, kEquals, 20.0f)});
+    }
+    void bases(int64_t v) {
+        for (const auto& [base, w] : base_rows_) {
+            const std::string s = maths::inBase(v, base);
+            w->setText(base == 2 ? maths::grouped(s, 8, ' ') : base == 16 ? maths::grouped(s, 4, ' ') : base == 10 ? maths::grouped(s, 3, ',') : s);
+        }
+        XApplication::requestFrame();
+    }
+
+    // ── Units ────────────────────────────────────────────────────────────────
+
+    static std::string pretty(long double v) {
+        char s[48];
+        std::snprintf(s, sizeof(s), "%.10Lg", v);
+        return s;
+    }
+    void units() {
+        if (mode_ != kUnits) return;
+        const auto& all = maths::kinds();
+        const auto& k = all[static_cast<size_t>(kind_)];
+        const auto a = maths::evaluate(amount_->text());        // (a sum will do too: 3*12)
+        const bool good = a.error.empty();
+        const auto& from = k.units[static_cast<size_t>(from_)];
+        const auto& to = k.units[static_cast<size_t>(to_)];
+        converted_ = good ? pretty(maths::convert(from, to, a.value)) : "";
+        if (!kinds_row_ || built_ != std::tuple(kind_, from_, to_)) {
+            built_ = {kind_, from_, to_};
+            auto save = [this] { AppSettings::save("units", std::to_string(kind_) + " " + std::to_string(from_) + " " + std::to_string(to_)); show(); };
+            std::vector<std::string> names, choices;
+            for (const auto& x : all) names.push_back(x.name);
+            for (const auto& u : k.units) choices.push_back(std::string(u.name) + " (" + u.symbol + ")");
+            auto pick = [&](const std::vector<std::string>& of, int at, const char* says, std::function<void(int)> f) {
+                auto d = std::make_shared<DropdownWidget>(of, at, [f, save](int i) { XApplication::post([f, save, i] { f(i); save(); }); });
+                d->setAccessibilityLabel(says);
+                d->setFixedSize(250.0f * textScale(), 0);
+                return d;
+            };
+            kinds_row_ = line({label("What", 13.0f, kDim), pick(names, kind_, "What to convert", [this](int i) { if (i != kind_) { kind_ = i; from_ = 0; to_ = 1; } })});
+            amount_->setFixedSize(200.0f * textScale(), 0);
+            from_row_ = line({label("From", 13.0f, kDim), amount_, pick(k.units.size() ? choices : names, from_, "From which unit", [this](int i) { if (i == to_) to_ = from_; from_ = i; })});
+            auto swap = key("Swap", [this, save] { XApplication::post([this, save] { std::swap(from_, to_); save(); }); }, kSign, 13.0f);
+            auto copy = key("Copy", [this] { Clipboard::setString(*XApplication::getBus(), converted_); }, kSign, 13.0f);
+            for (const auto& b : {swap, copy}) small(b);
+            copy->setAccessibilityLabel("Copy the result");
+            converted_text_ = label("", 22.0f, kText, 600);
+            auto cell = line({converted_text_});
+            cell->setFixedSize(200.0f * textScale(), 0);
+            to_row_ = line({label("To", 13.0f, kDim), cell, pick(choices, to_, "To which unit", [this](int i) { if (i == from_) from_ = to_; to_ = i; }), swap, copy});
+            for (const auto& r : {kinds_row_, from_row_, to_row_}) {     // (the words at the left take the same room)
+                auto w = std::make_shared<FlexRow>(Widgets{r->children()[0]});
+                w->setFixedSize(52.0f * textScale(), 0);
+                Widgets in{w};
+                for (size_t i = 1; i < r->children().size(); ++i) in.push_back(r->children()[i]);
+                r->clearChildren();
+                for (auto& x : in) r->addChild(x);
+            }
+        }
+        converted_text_->setText(good ? converted_ : "—");
+        auto others = std::make_shared<FlexColumn>();
+        others->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+        others->setGap(3);
+        if (good)
+            for (size_t i = 0; i < k.units.size(); ++i) {
+                if (static_cast<int>(i) == from_ || static_cast<int>(i) == to_) continue;
+                auto v = label(pretty(maths::convert(from, k.units[i], a.value)) + " " + k.units[i].symbol, 14.0f, kText);
+                auto r = line({label(k.units[i].name, 13.0f, kDim), std::make_shared<Spacer>(1, 1, true), v});
+                r->setPadding(9);
+                r->setBackgroundColor(kCard);
+                r->setBorderRadius(6);
+                others->addChild(r);
+            }
+        auto scroll = std::make_shared<ScrollViewWidget>(others);
+        scroll->setFlexGrow(1.0f);
+        keys_->clearChildren();
+        for (const auto& r : {kinds_row_, from_row_, to_row_}) keys_->addChild(r);
+        keys_->addChild(label(good ? "The same in" : a.unfinished ? "How much?" : a.error, 12.0f, kDim));
+        keys_->addChild(scroll);
+        XApplication::requestFrame();
+    }
+    // Starts at the left; a long one goes on under the edge.
+    static std::shared_ptr<Widget> line_of(const std::string& s) { return line({label(s, 13.0f, kText), std::make_shared<Spacer>(1, 1, true)}); }
+    static std::shared_ptr<FlexRow> line(Widgets in) {
+        auto r = std::make_shared<FlexRow>(std::move(in));
+        r->setGap(10);
+        r->setCrossAxisAlignment(CrossAxisAlignment::Center);
+        return r;
+    }
+
+    int mode_ = kBasic, base_ = 10, kind_ = 0, from_ = 0, to_ = 4;
+    bool degrees_ = true, answered_ = false;                // answered_: what's in the field is a result
+    std::string last_shown_, converted_;
+    long double last_ = 0;
+    std::map<long, std::string> past_sums_;
+    std::map<int, std::shared_ptr<TextWidget>> base_rows_;
+    std::tuple<int, int, int> built_{-1, -1, -1};
+    std::shared_ptr<SegmentedControlWidget> modes_;
+    std::shared_ptr<TextInputWidget> input_, amount_;
+    std::shared_ptr<TextWidget> result_, note_, converted_text_;
+    std::shared_ptr<FlexColumn> left_, display_, keys_, past_;
+    std::shared_ptr<FlexRow> root_, kinds_row_, from_row_, to_row_;
+    std::shared_ptr<ScrollViewWidget> past_scroll_;
 };
 
-double Parser::primary() {
-    skip();
+}  // namespace
 
-    // Parenthesised sub-expression
-    if (*p == '(') {
-        ++p;
-        double v = expr();
-        skip();
-        if (*p == ')') ++p;
-        return v;
-    }
-
-    // Named functions — longest-match first
-    if (tryWord("asin"))  { skip(); if(*p=='('){++p;} double a=expr(); skip(); if(*p==')'){++p;} return fromRad(std::asin(a)); }
-    if (tryWord("acos"))  { skip(); if(*p=='('){++p;} double a=expr(); skip(); if(*p==')'){++p;} return fromRad(std::acos(a)); }
-    if (tryWord("atan"))  { skip(); if(*p=='('){++p;} double a=expr(); skip(); if(*p==')'){++p;} return fromRad(std::atan(a)); }
-    if (tryWord("sin"))   { skip(); if(*p=='('){++p;} double a=expr(); skip(); if(*p==')'){++p;} return std::sin(toRad(a)); }
-    if (tryWord("cos"))   { skip(); if(*p=='('){++p;} double a=expr(); skip(); if(*p==')'){++p;} return std::cos(toRad(a)); }
-    if (tryWord("tan"))   { skip(); if(*p=='('){++p;} double a=expr(); skip(); if(*p==')'){++p;} return std::tan(toRad(a)); }
-    if (tryWord("sqrt"))  { skip(); if(*p=='('){++p;} double a=expr(); skip(); if(*p==')'){++p;} return std::sqrt(a); }
-    if (tryWord("ln"))    { skip(); if(*p=='('){++p;} double a=expr(); skip(); if(*p==')'){++p;} return std::log(a); }
-    if (tryWord("log"))   { skip(); if(*p=='('){++p;} double a=expr(); skip(); if(*p==')'){++p;} return std::log10(a); }
-    if (tryWord("exp"))   { skip(); if(*p=='('){++p;} double a=expr(); skip(); if(*p==')'){++p;} return std::exp(a); }
-    if (tryWord("abs"))   { skip(); if(*p=='('){++p;} double a=expr(); skip(); if(*p==')'){++p;} return std::fabs(a); }
-    if (tryWord("ceil"))  { skip(); if(*p=='('){++p;} double a=expr(); skip(); if(*p==')'){++p;} return std::ceil(a); }
-    if (tryWord("floor")) { skip(); if(*p=='('){++p;} double a=expr(); skip(); if(*p==')'){++p;} return std::floor(a); }
-
-    // Constants
-    if (tryWord("pi") || tryWord("π")) return M_PI;
-    if (tryWord("e"))                  return M_E;
-    if (tryWord("inf"))                return INFINITY;
-
-    // Number literal
-    return number();
-}
-
-double Parser::unary() {
-    skip();
-    if (*p == '-') { ++p; return -unary(); }
-    if (*p == '+') { ++p; return  unary(); }
-    return primary();
-}
-
-double Parser::power() {
-    double base = unary();
-    skip();
-    if (*p == '^') { ++p; return std::pow(base, power()); } // right-assoc
-    return base;
-}
-
-double Parser::term() {
-    double v = power();
-    while (true) {
-        skip();
-        if (*p == '*')      { ++p; v *= power(); }
-        else if (*p == '/') { ++p; double d = power(); if (d==0) throw std::runtime_error("div/0"); v /= d; }
-        else if (*p == '%') { ++p; double d = power(); if (d==0) throw std::runtime_error("mod/0"); v = std::fmod(v,d); }
-        else break;
-    }
-    return v;
-}
-
-double Parser::expr() {
-    double v = term();
-    while (true) {
-        skip();
-        if (*p == '+')      { ++p; v += term(); }
-        else if (*p == '-') {
-            // Peek: if '-' is followed by a digit/( it's a binary minus
-            ++p; v -= term();
-        }
-        else break;
-    }
-    return v;
-}
-
-// Evaluate an expression string. Throws std::runtime_error on parse error.
-static double evaluate(const std::string& expr_str, bool deg_mode) {
-    Parser p{ expr_str.c_str(), deg_mode };
-    double result = p.expr();
-    p.skip();
-    if (*p.p != '\0')
-        throw std::runtime_error(std::string("unexpected: ") + p.p);
-    return result;
-}
-
-// Format a double result for display
-static std::string fmtResult(double v) {
-    if (std::isinf(v)) return v > 0 ? "∞" : "-∞";
-    if (std::isnan(v)) return "NaN";
-    // If integer-valued and small enough, show as integer
-    if (v == std::floor(v) && std::fabs(v) < 1e15) {
-        long long iv = static_cast<long long>(v);
-        return std::to_string(iv);
-    }
-    // Otherwise up to 12 significant figures, strip trailing zeros
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "%.12g", v);
-    return buf;
-}
-
-} // anonymous namespace
-
-// ─── App ──────────────────────────────────────────────────────────────────────
-
-int main(int /*argc*/, char** /*argv*/) {
-
-    // ── State ─────────────────────────────────────────────────────────────────
-    static bool sci_mode  = false;
-    static bool deg_mode  = true;   // degrees (true) vs radians (false)
-    static std::vector<std::string> history; // "expr = result" entries
-
-    // Widgets that need cross-function access
-    static std::shared_ptr<TextInputWidget> expr_input;
-    static std::shared_ptr<TextWidget>      result_lbl;
-    static std::shared_ptr<TextWidget>      mode_lbl;   // DEG/RAD
-    static std::shared_ptr<FlexColumn>      history_col;
-    static std::shared_ptr<FlexColumn>      btn_grid_col;
-    static std::shared_ptr<FlexRow>         root_body;
-
-    // Forward declarations
-    static std::function<void()> rebuild_buttons;
-    static std::function<void()> rebuild_history;
-    // commit = false: a live preview while typing (result only); true: "=" or
-    // Enter — the result also goes into the history and replaces the
-    // expression for chaining. Committing on every keystroke filled the
-    // history with each prefix typed ("1 = 1", "12 = 12", "12+3 = 15", …).
-    static std::function<void(bool commit)> do_evaluate;
-    static std::function<void(const std::string&)> append;
-
-    // ── Evaluate current expression ───────────────────────────────────────────
-    do_evaluate = [](bool commit) {
-        if (!expr_input) return;
-        std::string expr = expr_input->text();
-        if (expr.empty()) return;
-        std::string res;
-        try {
-            // Replace display symbols with parser-friendly tokens
-            std::string clean = expr;
-            // × → *,  ÷ → /,  π → pi,  √ → sqrt(   — handled by replacing chars
-            for (size_t i = 0; i < clean.size(); ) {
-                // UTF-8 multi-byte: crude replacement
-                unsigned char c = (unsigned char)clean[i];
-                if (c == 0xC3) {
-                    unsigned char c2 = (unsigned char)clean[i+1];
-                    if (c2 == 0x97) { clean.replace(i,2,"*");  continue; } // ×
-                    if (c2 == 0xB7) { clean.replace(i,2,"/");  continue; } // ÷
-                    if (c2 == 0xB2) { clean.replace(i,2,"^2"); continue; } // ²
-                }
-                if (c == 0xCF && (unsigned char)clean[i+1] == 0x80) { // π
-                    clean.replace(i,2,"pi"); continue;
-                }
-                if (c == 0xE2) {
-                    // √ = E2 88 9A
-                    if (i+2<clean.size() &&
-                        (unsigned char)clean[i+1]==0x88 &&
-                        (unsigned char)clean[i+2]==0x9A) {
-                        clean.replace(i,3,"sqrt("); continue;
-                    }
-                    // ∞
-                    if (i+2<clean.size() &&
-                        (unsigned char)clean[i+1]==0x88 &&
-                        (unsigned char)clean[i+2]==0x9E) {
-                        clean.replace(i,3,"inf"); continue;
-                    }
-                }
-                ++i;
-            }
-            double v = evaluate(clean, deg_mode);
-            res = fmtResult(v);
-        } catch (const std::exception& ex) {
-            res = std::string("Error: ") + ex.what();
-        }
-
-        // A half-typed expression ("12+") isn't an error yet: the preview keeps
-        // the last result, and only "=" / Enter reports it.
-        if (result_lbl && (commit || !res.starts_with("Error"))) result_lbl->setText(res);
-
-        // Add to history (skip error entries)
-        if (commit && !res.starts_with("Error")) {
-            history.push_back(expr + " = " + res);
-            if (history.size() > 50) history.erase(history.begin());
-            rebuild_history();
-            // Place result into expression for chaining
-            expr_input->setText(res);
-        }
-    };
-
-    // ── Append token to expression ────────────────────────────────────────────
-    append = [](const std::string& tok) {
-        if (!expr_input) return;
-        std::string cur = expr_input->text();
-        // If the current content is a plain number result (from prior eval),
-        // clicking a function/operator continues; clicking a digit replaces.
-        expr_input->setText(cur + tok);
-        do_evaluate(false);   // the live result, as when typing
-    };
-
-    // ── Rebuild history list ──────────────────────────────────────────────────
-    rebuild_history = []() {
-        if (!history_col) return;
-        history_col->clearChildren();
-
-        auto hdr = std::make_shared<TextWidget>("History", 12.0f);
-        hdr->setColor(Color{0.6f, 0.6f, 0.6f, 1.0f});
-        history_col->addChild([&]{ auto c = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{hdr}); c->setPadding(6.0f); return c; }());
-        history_col->addChild(std::make_shared<DividerWidget>());
-
-        if (history.empty()) {
-            auto empty = std::make_shared<TextWidget>("No history", 11.0f);
-            empty->setColor(Color{0.4f, 0.4f, 0.4f, 1.0f});
-            history_col->addChild(
-                [&]{ auto c = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{empty}); c->setPadding(6.0f); return c; }());
-            return;
-        }
-        // Show newest first
-        for (int i = (int)history.size() - 1; i >= 0; --i) {
-            const std::string& entry = history[i];
-            // Extract the expression part (before " = ")
-            std::string entry_expr = entry;
-            auto sep = entry.find(" = ");
-            if (sep != std::string::npos)
-                entry_expr = entry.substr(0, sep);
-
-            auto lbl = std::make_shared<TextWidget>(entry, 10.5f);
-            lbl->setColor(Color{0.72f, 0.72f, 0.72f, 1.0f});
-            std::string recall = entry_expr;
-            auto btn = std::make_shared<ButtonWidget>(lbl, [recall]() {
-                if (expr_input) expr_input->setText(recall);
-            });
-            btn->setPadding(4.0f);
-            btn->setBackgroundColor(Color{0.12f, 0.12f, 0.14f, 1.0f});
-            history_col->addChild(btn);
-            history_col->addChild(std::make_shared<DividerWidget>(0.4f));
-        }
-
-        // Clear history button
-        auto clr = std::make_shared<ButtonWidget>(
-            std::make_shared<TextWidget>("Clear history", 11.0f),
-            []() { history.clear(); rebuild_history(); });
-        clr->setBackgroundColor(Color{0.22f, 0.12f, 0.12f, 1.0f});
-
-        clr->setPadding(6.0f);
-        history_col->addChild(std::make_shared<Spacer>(0, 8));
-        history_col->addChild(clr);
-    };
-
-    // ── Build button grid ─────────────────────────────────────────────────────
-    rebuild_buttons = []() {
-        if (!btn_grid_col) return;
-        btn_grid_col->clearChildren();
-
-        // Helper: make a calculator button
-        auto mk = [](const std::string& label,
-                     std::function<void()> action,
-                     Color bg = {0.20f, 0.20f, 0.22f, 1.0f},
-                     float fs = 15.0f) {
-            auto lbl = std::make_shared<TextWidget>(label, fs);
-            lbl->setColor(Color{0.92f, 0.92f, 0.92f, 1.0f});
-            auto btn = std::make_shared<ButtonWidget>(lbl, std::move(action));
-            btn->setBackgroundColor(bg);
-            // What a screen reader says for a key whose caption is a symbol.
-            static const std::pair<const char*, const char*> kSpoken[] = {
-                {"+", "plus"}, {"−", "minus"}, {"×", "times"}, {"÷", "divided by"},
-                {"=", "equals"}, {".", "point"}, {"%", "percent"}, {"(", "open bracket"},
-                {")", "close bracket"}, {"^", "to the power of"}, {"±", "plus or minus"},
-                {"√", "square root"}, {"⌫", "delete"}, {"π", "pi"}, {"x²", "squared"},
-                {"xⁿ", "to the power of n"}, {"C", "clear"}};
-            for (const auto& [cap, spoken] : kSpoken)
-                if (label == cap) btn->setAccessibilityLabel(spoken);
-
-            btn->setPadding(0.0f);
-            btn->setFlexGrow(1.0f);     // share the row's width; the row stretches it to its height
-            return btn;
-        };
-
-        Color op_bg  = {0.26f, 0.26f, 0.30f, 1.0f};
-        Color fn_bg  = {0.18f, 0.22f, 0.30f, 1.0f};
-        Color eq_bg  = {0.22f, 0.48f, 0.22f, 1.0f};
-        Color clr_bg = {0.38f, 0.16f, 0.16f, 1.0f};
-
-        auto row = [](std::vector<std::shared_ptr<Widget>> btns,
-                      float gap = 4.0f) {
-            // Rows share the keypad's height (min 40 px) and stretch their
-            // buttons to it, so the keypad fills the window instead of a
-            // fixed 50 px-per-row block in the corner.
-            auto r = std::make_shared<FlexRow>(std::move(btns));
-            r->setGap(gap);
-            r->setFlexGrow(1.0f);
-            r->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
-            return r;
-        };
-
-        // ── Scientific row 1: trig ────────────────────────────────────────────
-        if (sci_mode) {
-            btn_grid_col->addChild(row({
-                mk("sin",  [](){ append("sin("); },  fn_bg),
-                mk("cos",  [](){ append("cos("); },  fn_bg),
-                mk("tan",  [](){ append("tan("); },  fn_bg),
-                mk("asin", [](){ append("asin("); }, fn_bg),
-                mk("acos", [](){ append("acos("); }, fn_bg),
-                mk("atan", [](){ append("atan("); }, fn_bg),
-            }));
-            btn_grid_col->addChild(std::make_shared<Spacer>(0, 4));
-
-            // ── Scientific row 2: log/exp/root ────────────────────────────────
-            btn_grid_col->addChild(row({
-                mk("ln",   [](){ append("ln(");   }, fn_bg),
-                mk("log",  [](){ append("log(");  }, fn_bg),
-                mk("√",    [](){ append("sqrt("); }, fn_bg),
-                mk("xⁿ",   [](){ append("^");     }, fn_bg),
-                mk("x²",   [](){ append("^2");    }, fn_bg),
-                mk("exp",  [](){ append("exp(");  }, fn_bg),
-            }));
-            btn_grid_col->addChild(std::make_shared<Spacer>(0, 4));
-
-            // ── Scientific row 3: constants/misc ─────────────────────────────
-            btn_grid_col->addChild(row({
-                mk("π",    [](){ append("π");     }, fn_bg),
-                mk("e",    [](){ append("e");     }, fn_bg),
-                mk("(",    [](){ append("(");     }, op_bg),
-                mk(")",    [](){ append(")");     }, op_bg),
-                mk("%",    [](){ append("%");     }, op_bg),
-                mk(deg_mode ? "DEG" : "RAD", [](){
-                    deg_mode = !deg_mode;
-                    if (mode_lbl)
-                        mode_lbl->setText(deg_mode ? "DEG" : "RAD");
-                    rebuild_buttons();
-                }, Color{0.22f,0.26f,0.35f,1.0f}),
-            }));
-            btn_grid_col->addChild(std::make_shared<DividerWidget>());
-            btn_grid_col->addChild(std::make_shared<Spacer>(0, 4));
-        } else {
-            // Basic mode: just parentheses + percent row
-            btn_grid_col->addChild(row({
-                mk("(",    [](){ append("(");  }, op_bg),
-                mk(")",    [](){ append(")");  }, op_bg),
-                mk("%",    [](){ append("%");  }, op_bg),
-                mk("C",    [](){
-                    if (expr_input) expr_input->setText("");
-                    if (result_lbl) result_lbl->setText("");
-                }, clr_bg),
-            }));
-            btn_grid_col->addChild(std::make_shared<Spacer>(0, 4));
-        }
-
-        // ── Main numeric + operator grid (shared across modes) ────────────────
-        // Row: 7 8 9 ÷ [C in sci / already done in basic]
-        if (sci_mode) {
-            btn_grid_col->addChild(row({
-                mk("7",  [](){ append("7"); }),
-                mk("8",  [](){ append("8"); }),
-                mk("9",  [](){ append("9"); }),
-                mk("÷",  [](){ append("/"); }, op_bg),
-                mk("C",  [](){
-                    if (expr_input) expr_input->setText("");
-                    if (result_lbl) result_lbl->setText("");
-                }, clr_bg),
-                mk("⌫",  [](){
-                    if (!expr_input) return;
-                    std::string s = expr_input->text();
-                    if (!s.empty()) {
-                        // Pop UTF-8 char
-                        size_t n = s.size();
-                        while (n > 0 && (s[n-1] & 0xC0) == 0x80) --n;
-                        if (n > 0) --n;
-                        expr_input->setText(s.substr(0, n));
-                    }
-                }, op_bg),
-            }));
-        } else {
-            btn_grid_col->addChild(row({
-                mk("7",  [](){ append("7"); }),
-                mk("8",  [](){ append("8"); }),
-                mk("9",  [](){ append("9"); }),
-                mk("÷",  [](){ append("/"); }, op_bg),
-                mk("⌫",  [](){
-                    if (!expr_input) return;
-                    std::string s = expr_input->text();
-                    if (!s.empty()) {
-                        size_t n = s.size();
-                        while (n > 0 && (s[n-1] & 0xC0) == 0x80) --n;
-                        if (n > 0) --n;
-                        expr_input->setText(s.substr(0, n));
-                    }
-                }, op_bg),
-            }));
-        }
-        btn_grid_col->addChild(std::make_shared<Spacer>(0, 4));
-
-        btn_grid_col->addChild(row({
-            mk("4",  [](){ append("4"); }),
-            mk("5",  [](){ append("5"); }),
-            mk("6",  [](){ append("6"); }),
-            mk("×",  [](){ append("*"); }, op_bg),
-            mk("−",  [](){ append("-"); }, op_bg),
-        }));
-        btn_grid_col->addChild(std::make_shared<Spacer>(0, 4));
-
-        btn_grid_col->addChild(row({
-            mk("1",  [](){ append("1"); }),
-            mk("2",  [](){ append("2"); }),
-            mk("3",  [](){ append("3"); }),
-            mk("+",  [](){ append("+"); }, op_bg),
-            mk("^",  [](){ append("^"); }, op_bg),
-        }));
-        btn_grid_col->addChild(std::make_shared<Spacer>(0, 4));
-
-        // Bottom row: 0 . ± =
-        auto zero_btn = std::make_shared<ButtonWidget>(
-            [](){ auto t=std::make_shared<TextWidget>("0",15.0f); t->setColor({0.92f,0.92f,0.92f,1.0f}); return t; }(),
-            [](){ append("0"); });
-        zero_btn->setBackgroundColor(Color{0.20f,0.20f,0.22f,1.0f});
-
-        zero_btn->setFlexGrow(2.0f);  // wider zero
-
-        btn_grid_col->addChild(row({
-            zero_btn,
-            mk(".",  [](){ append("."); }),
-            mk("±",  [](){
-                if (!expr_input) return;
-                std::string s = expr_input->text();
-                if (!s.empty() && s[0] == '-') s = s.substr(1);
-                else s = "-" + s;
-                expr_input->setText(s);
-            }, op_bg),
-            mk("=",  [](){ do_evaluate(true); }, eq_bg, 18.0f),
-        }));
-    };
-
-    // ── Expression input ──────────────────────────────────────────────────────
-    expr_input = std::make_shared<TextInputWidget>("");
-    expr_input->setPlaceholder("Type an expression, or use the keys");
-    expr_input->setOnChanged([](const std::string&) { do_evaluate(false); });
-    expr_input->setOnSubmit([](const std::string&) { do_evaluate(true); });
-
-    // ── Result display ────────────────────────────────────────────────────────
-    result_lbl = std::make_shared<TextWidget>("0", 28.0f);
-    result_lbl->setColor(Color{0.88f, 0.95f, 0.88f, 1.0f});
-
-    // ── Display area ──────────────────────────────────────────────────────────
-    mode_lbl = std::make_shared<TextWidget>("DEG", 10.0f);
-    mode_lbl->setColor(Color{0.45f, 0.60f, 0.45f, 1.0f});
-
-    auto sci_btn = std::make_shared<ButtonWidget>(
-        std::make_shared<TextWidget>("SCI", 10.0f),
-        []() {
-            sci_mode = !sci_mode;
-            rebuild_buttons();
-        });
-    sci_btn->setBackgroundColor(Color{0.20f, 0.25f, 0.30f, 1.0f});
-
-    sci_btn->setPadding(4.0f);
-
-    auto display_top = std::make_shared<FlexRow>(
-        std::vector<std::shared_ptr<Widget>>{
-            mode_lbl,
-            std::make_shared<Spacer>(8, 0),
-            sci_btn,
-        });
-    display_top->setCrossAxisAlignment(CrossAxisAlignment::Center);
-    display_top->setPadding(4.0f);
-
-    auto display_area = std::make_shared<FlexColumn>(
-        std::vector<std::shared_ptr<Widget>>{
-            display_top,
-            [&]{ auto c = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{expr_input}); c->setPadding(6.0f);
-                  c->setCrossAxisAlignment(CrossAxisAlignment::Stretch); return c; }(),   // the field spans the width
-            [&]{ auto c = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{result_lbl}); c->setPadding(8.0f); return c; }(),
-            std::make_shared<DividerWidget>(1.0f),
-        });
-    display_area->setBackgroundColor(Color{0.07f, 0.08f, 0.07f, 1.0f});
-    display_area->setGap(0.0f);
-
-    // ── Button grid ───────────────────────────────────────────────────────────
-    btn_grid_col = std::make_shared<FlexColumn>(
-        std::vector<std::shared_ptr<Widget>>{});
-    btn_grid_col->setPadding(8.0f);
-    btn_grid_col->setGap(4.0f);
-    btn_grid_col->setFlexGrow(1.0f);   // the keypad takes the rest of the panel
-    btn_grid_col->setBackgroundColor(Color{0.09f, 0.09f, 0.11f, 1.0f});
-
-    // ── History sidebar ───────────────────────────────────────────────────────
-    history_col = std::make_shared<FlexColumn>(
-        std::vector<std::shared_ptr<Widget>>{});
-    history_col->setPadding(8.0f);
-    history_col->setGap(2.0f);
-    history_col->setFixedSize(180.0f, 0.0f);
-    history_col->setBackgroundColor(Color{0.10f, 0.10f, 0.13f, 1.0f});
-
-    auto history_scroll = std::make_shared<ScrollViewWidget>(history_col);
-    history_scroll->setFixedSize(180.0f, 0.0f);   // a fixed-width sidebar (no flex-grow: it competed with the keypad for width)
-
-    // ── Calculator panel (display + buttons) ──────────────────────────────────
-    auto calc_panel = std::make_shared<FlexColumn>(
-        std::vector<std::shared_ptr<Widget>>{
-            display_area,
-            btn_grid_col,
-        });
-    calc_panel->setFlexGrow(1.0f);
-    calc_panel->setGap(0.0f);
-    calc_panel->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
-
-    // ── Root ──────────────────────────────────────────────────────────────────
-    root_body = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{
-        calc_panel,
-        std::make_shared<DividerWidget>(),
-        history_scroll,
+int main() {
+    Calculator app;
+    const auto root = app.build();
+    return XApplication::Run(root, "/tmp/freebsdx.sock", false, false, [&app](XBusClient&) {
+        XApplication::setOnShortcut([&app](const InputMessage& e) { return app.key(e); });
+        app.start();
     });
-    root_body->setGap(0.0f);
-    root_body->setFlexGrow(1.0f);
-    root_body->setCrossAxisAlignment(CrossAxisAlignment::Stretch);   // panels fill the height
-
-    auto root = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{
-        root_body,
-    });
-    root->setGap(0.0f);
-    root->setBackgroundColor(Color{0.09f, 0.09f, 0.11f, 1.0f});
-
-    // Initial build
-    rebuild_buttons();
-    rebuild_history();
-
-    return XApplication::Run(root, "/tmp/freebsdx.sock", /*sandboxed=*/false,
-                             /*is_shell=*/false,
-        [](XBusClient&) {
-            XApplication::setTitle("Calculator");
-        });
 }
