@@ -37,7 +37,6 @@ public:
         modes_ = std::make_shared<SegmentedControlWidget>(std::vector<std::string>{"Basic", "Scientific", "Programmer", "Units"}, 0, [this](int m) {
             mode_ = m;
             AppSettings::save("mode", std::to_string(m));
-            answered_ = false;
             show();
         }, 104.0f);
         input_ = std::make_shared<TextInputWidget>("");
