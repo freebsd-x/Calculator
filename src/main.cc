@@ -9,6 +9,7 @@
 #include "xkit/element.h"
 #include "xkit/widget.h"
 #include "xkit/xbus_client.h"
+#include "shared/icons.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -154,7 +155,7 @@ private:
         // What a screen reader says for one whose caption is a sign.
         static const std::map<std::string, const char*> kSpoken{
             {"+", "plus"}, {"−", "minus"}, {"×", "times"}, {"÷", "divided by"}, {"=", "equals"}, {".", "point"}, {"%", "percent"}, {"(", "open bracket"}, {")", "close bracket"},
-            {"xⁿ", "to the power of"}, {"±", "plus or minus"}, {"√", "square root"}, {"⌫", "delete"}, {"π", "pi"}, {"x²", "squared"}, {"n!", "factorial"}, {"C", "clear"}, {"<<", "shift left"}, {">>", "shift right"}};
+            {"xⁿ", "to the power of"}, {"±", "plus or minus"}, {"√", "square root"}, {ICON_BACKSPACE, "delete"}, {"π", "pi"}, {"x²", "squared"}, {"n!", "factorial"}, {"C", "clear"}, {"<<", "shift left"}, {">>", "shift right"}};
         if (const auto it = kSpoken.find(cap); it != kSpoken.end()) b->setAccessibilityLabel(it->second);
         return b;
     }
@@ -332,7 +333,7 @@ private:
             row({types("π", kFunction), types("e", kFunction), types("√", "√(", kFunction), types("x²", "^2", kFunction), types("xⁿ", "^", kFunction), types("1/x", "^-1", kFunction)});
         }
         auto clear_key = key("C", [this] { clear(); }, kClear);
-        auto back_key = key("⌫", [this] { back(); }, kSign);
+        auto back_key = key(ICON_BACKSPACE, [this] { back(); }, kSign);
         row({clear_key, types("(", kSign), types(")", kSign), types("%", kSign), back_key});
         row({types("7"), types("8"), types("9"), types("÷", "/", kSign), more ? types("^", kSign) : types("√", "√(", kSign)});
         row({types("4"), types("5"), types("6"), types("×", "*", kSign), types("x²", "^2", kSign)});
@@ -385,7 +386,7 @@ private:
         row({d("C"), d("D"), d("4"), d("5"), d("6"), types("×", "*", kSign)});
         row({d("E"), d("F"), d("1"), d("2"), d("3"), types("−", "-", kSign)});
         auto clear_key = key("Clear", [this] { clear(); }, kClear, 13.0f);
-        auto back_key = key("⌫", [this] { back(); }, kSign);
+        auto back_key = key(ICON_BACKSPACE, [this] { back(); }, kSign);
         row({clear_key, back_key, types("%", kSign), d("0"), types("+", kSign), key("=", [this] { equals(); }, kEquals, 20.0f)});
     }
     void bases(int64_t v) {
