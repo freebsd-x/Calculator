@@ -5,6 +5,7 @@
 #include "shared/protocol.h"
 #include "xkit/app_settings.h"
 #include "xkit/application.h"
+#include "xkit/translator.h"
 #include "xkit/clipboard.h"
 #include "xkit/element.h"
 #include "xkit/widget.h"
@@ -35,14 +36,14 @@ enum Mode { kBasic, kScientific, kProgrammer, kUnits };
 class Calculator {
 public:
     std::shared_ptr<Widget> build() {
-        modes_ = std::make_shared<SegmentedControlWidget>(std::vector<std::string>{"Basic", "Scientific", "Programmer", "Units"}, 0, [this](int m) {
+        modes_ = std::make_shared<SegmentedControlWidget>(std::vector<std::string>{fbx::xkit::tr("Basic"), fbx::xkit::tr("Scientific"), fbx::xkit::tr("Programmer"), fbx::xkit::tr("Units")}, 0, [this](int m) {
             mode_ = m;
             AppSettings::save("mode", std::to_string(m));
             show();
         }, 104.0f);
         input_ = std::make_shared<TextInputWidget>("");
-        input_->setPlaceholder("Type a sum, or use the keys");
-        input_->setAccessibilityLabel("The sum");
+        input_->setPlaceholder(fbx::xkit::tr("Type a sum, or use the keys"));
+        input_->setAccessibilityLabel(fbx::xkit::tr("The sum"));
         input_->setFontSize(18.0f);
         input_->setOnChanged([this](const std::string& s) {
             // A digit typed right after a result begins another sum, as with the keys.
@@ -88,7 +89,7 @@ public:
         whole->setBackgroundColor(kBack);
 
         amount_ = std::make_shared<TextInputWidget>("1");
-        amount_->setAccessibilityLabel("How much");
+        amount_->setAccessibilityLabel(fbx::xkit::tr("How much"));
         amount_->setFontSize(20.0f);
         field(amount_);
         amount_->setOnChanged([this](const std::string&) { XApplication::post([this] { units(); }); });
@@ -99,7 +100,7 @@ public:
     }
 
     void start() {
-        XApplication::setTitle("Calculator");
+        XApplication::setTitle(fbx::xkit::tr("Calculator"));
         AppSettings::load("mode", [this](const std::string& v) {
             const int m = std::atoi(v.c_str());
             if (m < kBasic || m > kUnits) return;
@@ -140,7 +141,7 @@ public:
 
 private:
     static std::shared_ptr<TextWidget> label(const std::string& s, float size, Color c, uint32_t weight = 400) {
-        auto t = std::make_shared<TextWidget>(s, size);
+        auto t = std::make_shared<TextWidget>(fbx::xkit::tr(s), size);   // (in the desktop's language: a number stays as it is)
         t->setColor(c);
         t->setFontWeight(weight);
         return t;
@@ -156,7 +157,7 @@ private:
         static const std::map<std::string, const char*> kSpoken{
             {"+", "plus"}, {"−", "minus"}, {"×", "times"}, {"÷", "divided by"}, {"=", "equals"}, {".", "point"}, {"%", "percent"}, {"(", "open bracket"}, {")", "close bracket"},
             {"xⁿ", "to the power of"}, {"±", "plus or minus"}, {"√", "square root"}, {ICON_BACKSPACE, "delete"}, {"π", "pi"}, {"x²", "squared"}, {"n!", "factorial"}, {"C", "clear"}, {"<<", "shift left"}, {">>", "shift right"}};
-        if (const auto it = kSpoken.find(cap); it != kSpoken.end()) b->setAccessibilityLabel(it->second);
+        if (const auto it = kSpoken.find(cap); it != kSpoken.end()) b->setAccessibilityLabel(fbx::xkit::tr(it->second));
         return b;
     }
     // As wide as its caption, beside other things.
@@ -179,7 +180,22 @@ private:
     }
     std::shared_ptr<ButtonWidget> types(const std::string& cap, const std::string& what, Color back = kKey) { return key(cap, [this, what] { add(what); }, back, cap.size() > 4 ? 13.0f : 16.0f); }
     std::shared_ptr<ButtonWidget> types(const std::string& cap, Color back = kKey) { return types(cap, cap, back); }
-    void note(const std::string& s) { note_->setText(s); XApplication::requestFrame(); }
+    // Words the catalog has in another sense (sound's Volume, a date's From).
+    static std::string unitWord(const std::string& w) {
+        if (fbx::xkit::korean()) {
+            static const std::map<std::string, std::string> kHere{{"Volume", "부피"}, {"Area", "넓이"}, {"From", "변환 전"}, {"To", "변환 후"}};
+            if (const auto it = kHere.find(w); it != kHere.end()) return it->second;
+        }
+        return fbx::xkit::tr(w);
+    }
+    // What maths says, in the desktop's language (maths stays English for its tests).
+    static std::string errorShown(const std::string& e) {
+        static const std::string known = "” isn't known here", base = "” isn't a digit in base ";
+        if (e.starts_with("“") && e.ends_with(known)) return fbx::xkit::trf("“{0}” isn't known here", {e.substr(3, e.size() - 3 - known.size())});
+        if (const size_t at = e.find(base); e.starts_with("“") && at != std::string::npos) return fbx::xkit::trf("“{0}” isn't a digit in base {1}", {e.substr(3, at - 3), e.substr(at + base.size())});
+        return fbx::xkit::tr(e);
+    }
+    void note(const std::string& s) { note_->setText(errorShown(s)); XApplication::requestFrame(); }
 
     // ── The sum ──────────────────────────────────────────────────────────────
 
@@ -270,7 +286,7 @@ private:
                     fillPast();
                 });
             });
-            none->setAccessibilityLabel("Clear the history");
+            none->setAccessibilityLabel(fbx::xkit::tr("Clear the history"));
             none->setPadding(6);
             none->setBackgroundColor(kKey);
             none->setBorderRadius(6);
@@ -316,7 +332,7 @@ private:
     std::shared_ptr<Widget> answerRow() {
         auto copy = key("Copy", [this] { Clipboard::setString(*XApplication::getBus(), copied()); note("Copied"); }, kSign, 13.0f);
         small(copy);
-        copy->setAccessibilityLabel("Copy the result");
+        copy->setAccessibilityLabel(fbx::xkit::tr("Copy the result"));
         auto r = std::make_shared<FlexRow>(Widgets{result_, std::make_shared<Spacer>(1, 1, true), note_, copy});
         r->setCrossAxisAlignment(CrossAxisAlignment::Center);
         r->setGap(10);
@@ -369,7 +385,7 @@ private:
             b->setPadding(6);
             b->setBorderRadius(6);
             b->setBackgroundColor(base == base_ ? kEquals : kCard);
-            b->setAccessibilityLabel(std::string(name) + (base == base_ ? ", typed in" : ""));
+            b->setAccessibilityLabel(base == base_ ? fbx::xkit::trf("{0}, typed in", {fbx::xkit::tr(name)}) : fbx::xkit::tr(name));
             list->addChild(b);
         }
         keys_->addChild(list);
@@ -417,25 +433,25 @@ private:
             built_ = {kind_, from_, to_};
             auto save = [this] { AppSettings::save("units", std::to_string(kind_) + " " + std::to_string(from_) + " " + std::to_string(to_)); show(); };
             std::vector<std::string> names, choices;
-            for (const auto& x : all) names.push_back(x.name);
-            for (const auto& u : k.units) choices.push_back(std::string(u.name) + " (" + u.symbol + ")");
+            for (const auto& x : all) names.push_back(unitWord(x.name));
+            for (const auto& u : k.units) choices.push_back(fbx::xkit::tr(u.name) + " (" + u.symbol + ")");
             auto pick = [&](const std::vector<std::string>& of, int at, const char* says, std::function<void(int)> f) {
                 auto d = std::make_shared<DropdownWidget>(of, at, [f, save](int i) { XApplication::post([f, save, i] { f(i); save(); }); });
-                d->setAccessibilityLabel(says);
+                d->setAccessibilityLabel(fbx::xkit::tr(says));
                 d->setFixedSize(250.0f * textScale(), 0);
                 return d;
             };
             kinds_row_ = line({label("What", 13.0f, kDim), pick(names, kind_, "What to convert", [this](int i) { if (i != kind_) { kind_ = i; from_ = 0; to_ = 1; } })});
             amount_->setFixedSize(200.0f * textScale(), 0);
-            from_row_ = line({label("From", 13.0f, kDim), amount_, pick(k.units.size() ? choices : names, from_, "From which unit", [this](int i) { if (i == to_) to_ = from_; from_ = i; })});
+            from_row_ = line({label(unitWord("From"), 13.0f, kDim), amount_, pick(k.units.size() ? choices : names, from_, "From which unit", [this](int i) { if (i == to_) to_ = from_; from_ = i; })});
             auto swap = key("Swap", [this, save] { XApplication::post([this, save] { std::swap(from_, to_); save(); }); }, kSign, 13.0f);
             auto copy = key("Copy", [this] { Clipboard::setString(*XApplication::getBus(), converted_); }, kSign, 13.0f);
             for (const auto& b : {swap, copy}) small(b);
-            copy->setAccessibilityLabel("Copy the result");
+            copy->setAccessibilityLabel(fbx::xkit::tr("Copy the result"));
             converted_text_ = label("", 22.0f, kText, 600);
             auto cell = line({converted_text_});
             cell->setFixedSize(200.0f * textScale(), 0);
-            to_row_ = line({label("To", 13.0f, kDim), cell, pick(choices, to_, "To which unit", [this](int i) { if (i == from_) from_ = to_; to_ = i; }), swap, copy});
+            to_row_ = line({label(unitWord("To"), 13.0f, kDim), cell, pick(choices, to_, "To which unit", [this](int i) { if (i == from_) from_ = to_; to_ = i; }), swap, copy});
             for (const auto& r : {kinds_row_, from_row_, to_row_}) {     // (the words at the left take the same room)
                 auto w = std::make_shared<FlexRow>(Widgets{r->children()[0]});
                 w->setFixedSize(52.0f * textScale(), 0);
@@ -463,7 +479,7 @@ private:
         scroll->setFlexGrow(1.0f);
         keys_->clearChildren();
         for (const auto& r : {kinds_row_, from_row_, to_row_}) keys_->addChild(r);
-        keys_->addChild(label(good ? "The same in" : a.unfinished ? "How much?" : a.error, 12.0f, kDim));
+        keys_->addChild(label(good ? "The same in" : a.unfinished ? "How much?" : errorShown(a.error), 12.0f, kDim));
         keys_->addChild(scroll);
         XApplication::requestFrame();
     }
