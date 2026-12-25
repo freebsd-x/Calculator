@@ -27,8 +27,11 @@ using namespace fbx::shared;
 namespace {
 
 using Widgets = std::vector<std::shared_ptr<Widget>>;
-constexpr Color kText{0.94f, 0.95f, 0.98f, 1.0f}, kDim{0.6f, 0.64f, 0.73f, 1.0f}, kKey{0.19f, 0.2f, 0.24f, 1.0f}, kSign{0.25f, 0.27f, 0.34f, 1.0f}, kFunction{0.16f, 0.2f, 0.29f, 1.0f},
-                kEquals{0.2f, 0.36f, 0.66f, 1.0f}, kClear{0.36f, 0.17f, 0.18f, 1.0f}, kBack{0.08f, 0.1f, 0.14f, 1.0f}, kCard{0.12f, 0.14f, 0.2f, 1.0f};
+// Digits raised, signs a shade apart (the theme's pressed, over the window: lighter in dark,
+// darker in light), functions on the card, = the accent; Clear says so in red.
+constexpr ThemeRole kText = ThemeRole::Text, kDim = ThemeRole::TextSecondary, kKey = ThemeRole::SurfaceRaised, kSign = ThemeRole::Pressed,
+                    kFunction = ThemeRole::Surface, kEquals = ThemeRole::AccentFill, kClear = ThemeRole::SurfaceRaised, kBack = ThemeRole::Background,
+                    kCard = ThemeRole::Surface;
 constexpr size_t kKept = 40;                               // sums remembered
 
 enum Mode { kBasic, kScientific, kProgrammer, kUnits };
@@ -44,7 +47,7 @@ public:
         input_ = std::make_shared<TextInputWidget>("");
         input_->setPlaceholder(fbx::xkit::tr("Type a sum, or use the keys"));
         input_->setAccessibilityLabel(fbx::xkit::tr("The sum"));
-        input_->setFontSize(18.0f);
+        input_->setFontSize(textSize(TextRole::Title));
         input_->setOnChanged([this](const std::string& s) {
             // A digit typed right after a result begins another sum, as with the keys.
             const bool another = std::exchange(answered_, false) && s.size() == last_shown_.size() + 1 && s.starts_with(last_shown_) && s.back() >= '0' && s.back() <= '9';
@@ -55,7 +58,7 @@ public:
         input_->setAutofocus(true);
         field(input_);
         result_ = label("0", 34.0f, kText, 300);
-        note_ = label("", 12.0f, kDim);
+        note_ = label("", textSize(TextRole::Body), kDim);
         auto top = std::make_shared<FlexColumn>(Widgets{});
         top->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
         top->setGap(10);
@@ -90,7 +93,7 @@ public:
 
         amount_ = std::make_shared<TextInputWidget>("1");
         amount_->setAccessibilityLabel(fbx::xkit::tr("How much"));
-        amount_->setFontSize(20.0f);
+        amount_->setFontSize(textSize(TextRole::Title));
         field(amount_);
         amount_->setOnChanged([this](const std::string&) { XApplication::post([this] { units(); }); });
         amount_->setOnSubmit([this](const std::string&) { XApplication::post([this] { units(); }); });
@@ -140,16 +143,16 @@ public:
     }
 
 private:
-    static std::shared_ptr<TextWidget> label(const std::string& s, float size, Color c, uint32_t weight = 400) {
+    static std::shared_ptr<TextWidget> label(const std::string& s, float size, ThemeRole c, uint32_t weight = 400) {
         auto t = std::make_shared<TextWidget>(fbx::xkit::tr(s), size);   // (in the desktop's language: a number stays as it is)
         t->setColor(c);
         t->setFontWeight(weight);
         return t;
     }
-    static std::shared_ptr<ButtonWidget> key(const std::string& cap, std::function<void()> f, Color back = kKey, float size = 16.0f) {
-        auto b = std::make_shared<ButtonWidget>(label(cap, size, kText), std::move(f));
+    static std::shared_ptr<ButtonWidget> key(const std::string& cap, std::function<void()> f, ThemeRole back = kKey, float size = textSize(TextRole::Subtitle)) {
+        auto b = std::make_shared<ButtonWidget>(label(cap, size, back == kEquals ? ThemeRole::OnAccent : kText), std::move(f));
         b->setBackgroundColor(back);
-        b->setBorderRadius(8);
+        b->setBorderRadius(radius::control);
         b->setPadding(0);
         b->setFlexGrow(1.0f);
         b->setFlexBasis(0);
@@ -168,8 +171,8 @@ private:
     }
     static void field(const std::shared_ptr<TextInputWidget>& f) {
         f->setPadding(8);
-        f->setBackgroundColor({0.16f, 0.19f, 0.26f, 1.0f});
-        f->setBorderRadius(8);
+        f->setBackgroundColor(ThemeRole::Background);
+        f->setBorderRadius(radius::control);
     }
     void row(Widgets in) {
         auto r = std::make_shared<FlexRow>(std::move(in));
@@ -178,8 +181,8 @@ private:
         r->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
         keys_->addChild(r);
     }
-    std::shared_ptr<ButtonWidget> types(const std::string& cap, const std::string& what, Color back = kKey) { return key(cap, [this, what] { add(what); }, back, cap.size() > 4 ? 13.0f : 16.0f); }
-    std::shared_ptr<ButtonWidget> types(const std::string& cap, Color back = kKey) { return types(cap, cap, back); }
+    std::shared_ptr<ButtonWidget> types(const std::string& cap, const std::string& what, ThemeRole back = kKey) { return key(cap, [this, what] { add(what); }, back, cap.size() > 4 ? textSize(TextRole::Body) : textSize(TextRole::Subtitle)); }
+    std::shared_ptr<ButtonWidget> types(const std::string& cap, ThemeRole back = kKey) { return types(cap, cap, back); }
     // Words the catalog has in another sense (sound's Volume, a date's From).
     static std::string unitWord(const std::string& w) {
         if (fbx::xkit::korean()) {
@@ -275,11 +278,11 @@ private:
     }
     void fillPast() {
         past_->clearChildren();
-        auto head = std::make_shared<FlexRow>(Widgets{label("History", 13.0f, kDim, 600), std::make_shared<Spacer>(1, 1, true)});
+        auto head = std::make_shared<FlexRow>(Widgets{label("History", textSize(TextRole::Body), kDim, 600), std::make_shared<Spacer>(1, 1, true)});
         head->setCrossAxisAlignment(CrossAxisAlignment::Center);
         head->setPadding(4);
         if (!past_sums_.empty()) {
-            auto none = std::make_shared<ButtonWidget>(label("Clear", 12.0f, kDim), [this] {
+            auto none = std::make_shared<ButtonWidget>(label("Clear", textSize(TextRole::Body), kDim), [this] {
                 XApplication::post([this] {
                     for (const auto& [n, line] : past_sums_) AppSettings::save("sum" + std::to_string(static_cast<size_t>(n) % kKept), "");
                     past_sums_.clear();
@@ -289,11 +292,11 @@ private:
             none->setAccessibilityLabel(fbx::xkit::tr("Clear the history"));
             none->setPadding(6);
             none->setBackgroundColor(kKey);
-            none->setBorderRadius(6);
+            none->setBorderRadius(radius::control);
             head->addChild(none);
         }
         past_->addChild(head);
-        if (past_sums_.empty()) past_->addChild(label("What you work out is kept here.", 12.0f, kDim));
+        if (past_sums_.empty()) past_->addChild(label("What you work out is kept here.", textSize(TextRole::Body), kDim));
         for (auto it = past_sums_.rbegin(); it != past_sums_.rend(); ++it) {
             const std::string& line = it->second;
             auto b = std::make_shared<ButtonWidget>(line_of(line), [this, sum = line.substr(0, line.rfind(" = "))] {
@@ -304,7 +307,7 @@ private:
             });
             b->setPadding(8);
             b->setBackgroundColor(kCard);
-            b->setBorderRadius(6);
+            b->setBorderRadius(radius::control);
             past_->addChild(b);
         }
         XApplication::requestFrame();
@@ -330,7 +333,7 @@ private:
         XApplication::requestFrame();
     }
     std::shared_ptr<Widget> answerRow() {
-        auto copy = key("Copy", [this] { Clipboard::setString(*XApplication::getBus(), copied()); note("Copied"); }, kSign, 13.0f);
+        auto copy = key("Copy", [this] { Clipboard::setString(*XApplication::getBus(), copied()); note("Copied"); }, kSign, textSize(TextRole::Body));
         small(copy);
         copy->setAccessibilityLabel(fbx::xkit::tr("Copy the result"));
         auto r = std::make_shared<FlexRow>(Widgets{result_, std::make_shared<Spacer>(1, 1, true), note_, copy});
@@ -344,11 +347,12 @@ private:
             row({types("sin", "sin(", kFunction), types("cos", "cos(", kFunction), types("tan", "tan(", kFunction), types("ln", "ln(", kFunction), types("log", "log(", kFunction),
                  key(degrees_ ? "Degrees" : "Radians", [this] {
                      XApplication::post([this] { degrees_ = !degrees_; AppSettings::save("angle", degrees_ ? "deg" : "rad"); show(); });
-                 }, kSign, 12.0f)});
+                 }, kSign, textSize(TextRole::Body))});
             row({types("asin", "asin(", kFunction), types("acos", "acos(", kFunction), types("atan", "atan(", kFunction), types("exp", "exp(", kFunction), types("n!", "!", kFunction), types("mod", " mod ", kSign)});
             row({types("π", kFunction), types("e", kFunction), types("√", "√(", kFunction), types("x²", "^2", kFunction), types("xⁿ", "^", kFunction), types("1/x", "^-1", kFunction)});
         }
         auto clear_key = key("C", [this] { clear(); }, kClear);
+        std::static_pointer_cast<TextWidget>(clear_key->child())->setColor(ThemeRole::Danger);
         auto back_key = key(ICON_BACKSPACE, [this] { back(); }, kSign);
         row({clear_key, types("(", kSign), types(")", kSign), types("%", kSign), back_key});
         row({types("7"), types("8"), types("9"), types("÷", "/", kSign), more ? types("^", kSign) : types("√", "√(", kSign)});
@@ -357,7 +361,7 @@ private:
         auto zero = types("0");
         zero->setFlexGrow(2.0f);
         zero->setFlexBasis(6);
-        row({zero, types("."), types("+", kSign), key("=", [this] { equals(); }, kEquals, 20.0f)});
+        row({zero, types("."), types("+", kSign), key("=", [this] { equals(); }, kEquals, textSize(TextRole::Title))});
     }
 
     void programmer() {
@@ -366,10 +370,10 @@ private:
         list->setGap(3);
         base_rows_.clear();
         for (const auto& [name, base] : {std::pair{"Hexadecimal", 16}, std::pair{"Decimal", 10}, std::pair{"Octal", 8}, std::pair{"Binary", 2}}) {
-            auto value = label("0", 13.0f, kText);
+            auto value = label("0", textSize(TextRole::Body), kText);
             value->setFontFamily("monospace");
             base_rows_[base] = value;
-            auto n = std::make_shared<FlexRow>(Widgets{label(name, 12.0f, kDim)});
+            auto n = std::make_shared<FlexRow>(Widgets{label(name, textSize(TextRole::Body), kDim)});
             n->setFixedSize(92.0f * textScale(), 0);
             auto in = std::make_shared<FlexRow>(Widgets{n, value, std::make_shared<Spacer>(1, 1, true)});
             auto b = std::make_shared<ButtonWidget>(in, [this, base = base] {
@@ -383,8 +387,8 @@ private:
                 });
             });
             b->setPadding(6);
-            b->setBorderRadius(6);
-            b->setBackgroundColor(base == base_ ? kEquals : kCard);
+            b->setBorderRadius(radius::control);
+            b->setBackgroundColor(base == base_ ? ThemeRole::AccentSubtle : kCard);
             b->setAccessibilityLabel(base == base_ ? fbx::xkit::trf("{0}, typed in", {fbx::xkit::tr(name)}) : fbx::xkit::tr(name));
             list->addChild(b);
         }
@@ -394,16 +398,17 @@ private:
             const int v = c[0] <= '9' ? c[0] - '0' : c[0] - 'A' + 10;
             if (v < base_) return types(c);
             auto b = key(c, [] {}, kBack);
-            std::static_pointer_cast<TextWidget>(b->child())->setColor({0.32f, 0.34f, 0.4f, 1.0f});
+            std::static_pointer_cast<TextWidget>(b->child())->setColor(withAlpha(ThemeManager::getInstance().colorOf(ThemeRole::TextSecondary), 0.4f));
             return b;
         };
         row({types("and", " and ", kFunction), types("or", " or ", kFunction), types("xor", " xor ", kFunction), types("not", " not ", kFunction), types("<<", " << ", kFunction), types(">>", " >> ", kFunction)});
         row({d("A"), d("B"), d("7"), d("8"), d("9"), types("÷", "/", kSign)});
         row({d("C"), d("D"), d("4"), d("5"), d("6"), types("×", "*", kSign)});
         row({d("E"), d("F"), d("1"), d("2"), d("3"), types("−", "-", kSign)});
-        auto clear_key = key("Clear", [this] { clear(); }, kClear, 13.0f);
+        auto clear_key = key("Clear", [this] { clear(); }, kClear, textSize(TextRole::Body));
+        std::static_pointer_cast<TextWidget>(clear_key->child())->setColor(ThemeRole::Danger);
         auto back_key = key(ICON_BACKSPACE, [this] { back(); }, kSign);
-        row({clear_key, back_key, types("%", kSign), d("0"), types("+", kSign), key("=", [this] { equals(); }, kEquals, 20.0f)});
+        row({clear_key, back_key, types("%", kSign), d("0"), types("+", kSign), key("=", [this] { equals(); }, kEquals, textSize(TextRole::Title))});
     }
     void bases(int64_t v) {
         for (const auto& [base, w] : base_rows_) {
@@ -441,17 +446,17 @@ private:
                 d->setFixedSize(250.0f * textScale(), 0);
                 return d;
             };
-            kinds_row_ = line({label("What", 13.0f, kDim), pick(names, kind_, "What to convert", [this](int i) { if (i != kind_) { kind_ = i; from_ = 0; to_ = 1; } })});
+            kinds_row_ = line({label("What", textSize(TextRole::Body), kDim), pick(names, kind_, "What to convert", [this](int i) { if (i != kind_) { kind_ = i; from_ = 0; to_ = 1; } })});
             amount_->setFixedSize(200.0f * textScale(), 0);
-            from_row_ = line({label(unitWord("From"), 13.0f, kDim), amount_, pick(k.units.size() ? choices : names, from_, "From which unit", [this](int i) { if (i == to_) to_ = from_; from_ = i; })});
-            auto swap = key("Swap", [this, save] { XApplication::post([this, save] { std::swap(from_, to_); save(); }); }, kSign, 13.0f);
-            auto copy = key("Copy", [this] { Clipboard::setString(*XApplication::getBus(), converted_); }, kSign, 13.0f);
+            from_row_ = line({label(unitWord("From"), textSize(TextRole::Body), kDim), amount_, pick(k.units.size() ? choices : names, from_, "From which unit", [this](int i) { if (i == to_) to_ = from_; from_ = i; })});
+            auto swap = key("Swap", [this, save] { XApplication::post([this, save] { std::swap(from_, to_); save(); }); }, kSign, textSize(TextRole::Body));
+            auto copy = key("Copy", [this] { Clipboard::setString(*XApplication::getBus(), converted_); }, kSign, textSize(TextRole::Body));
             for (const auto& b : {swap, copy}) small(b);
             copy->setAccessibilityLabel(fbx::xkit::tr("Copy the result"));
-            converted_text_ = label("", 22.0f, kText, 600);
+            converted_text_ = label("", textSize(TextRole::LargeTitle), kText, 600);
             auto cell = line({converted_text_});
             cell->setFixedSize(200.0f * textScale(), 0);
-            to_row_ = line({label(unitWord("To"), 13.0f, kDim), cell, pick(choices, to_, "To which unit", [this](int i) { if (i == from_) from_ = to_; to_ = i; }), swap, copy});
+            to_row_ = line({label(unitWord("To"), textSize(TextRole::Body), kDim), cell, pick(choices, to_, "To which unit", [this](int i) { if (i == from_) from_ = to_; to_ = i; }), swap, copy});
             for (const auto& r : {kinds_row_, from_row_, to_row_}) {     // (the words at the left take the same room)
                 auto w = std::make_shared<FlexRow>(Widgets{r->children()[0]});
                 w->setFixedSize(52.0f * textScale(), 0);
@@ -468,23 +473,23 @@ private:
         if (good)
             for (size_t i = 0; i < k.units.size(); ++i) {
                 if (static_cast<int>(i) == from_ || static_cast<int>(i) == to_) continue;
-                auto v = label(pretty(maths::convert(from, k.units[i], a.value)) + " " + k.units[i].symbol, 14.0f, kText);
-                auto r = line({label(k.units[i].name, 13.0f, kDim), std::make_shared<Spacer>(1, 1, true), v});
+                auto v = label(pretty(maths::convert(from, k.units[i], a.value)) + " " + k.units[i].symbol, textSize(TextRole::Subtitle), kText);
+                auto r = line({label(k.units[i].name, textSize(TextRole::Body), kDim), std::make_shared<Spacer>(1, 1, true), v});
                 r->setPadding(9);
                 r->setBackgroundColor(kCard);
-                r->setBorderRadius(6);
+                r->setBorderRadius(radius::control);
                 others->addChild(r);
             }
         auto scroll = std::make_shared<ScrollViewWidget>(others);
         scroll->setFlexGrow(1.0f);
         keys_->clearChildren();
         for (const auto& r : {kinds_row_, from_row_, to_row_}) keys_->addChild(r);
-        keys_->addChild(label(good ? "The same in" : a.unfinished ? "How much?" : errorShown(a.error), 12.0f, kDim));
+        keys_->addChild(label(good ? "The same in" : a.unfinished ? "How much?" : errorShown(a.error), textSize(TextRole::Body), kDim));
         keys_->addChild(scroll);
         XApplication::requestFrame();
     }
     // Starts at the left; a long one goes on under the edge.
-    static std::shared_ptr<Widget> line_of(const std::string& s) { return line({label(s, 13.0f, kText), std::make_shared<Spacer>(1, 1, true)}); }
+    static std::shared_ptr<Widget> line_of(const std::string& s) { return line({label(s, textSize(TextRole::Body), kText), std::make_shared<Spacer>(1, 1, true)}); }
     static std::shared_ptr<FlexRow> line(Widgets in) {
         auto r = std::make_shared<FlexRow>(std::move(in));
         r->setGap(10);
