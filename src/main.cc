@@ -27,9 +27,10 @@ using namespace fbx::shared;
 namespace {
 
 using Widgets = std::vector<std::shared_ptr<Widget>>;
-// Digits raised, signs a shade apart (the theme's pressed, over the window: lighter in dark,
-// darker in light), functions on the card, = the accent; Clear says so in red.
-constexpr ThemeRole kText = ThemeRole::Text, kDim = ThemeRole::TextSecondary, kKey = ThemeRole::SurfaceRaised, kSign = ThemeRole::Pressed,
+// Digits raised, signs a shade apart (the theme's hover, over the window: lighter in dark,
+// darker in light; its pressed was too heavy in light), functions on the card, = the
+// accent; Clear says so in red.
+constexpr ThemeRole kText = ThemeRole::Text, kDim = ThemeRole::TextSecondary, kKey = ThemeRole::SurfaceRaised, kSign = ThemeRole::Hover,
                     kFunction = ThemeRole::Surface, kEquals = ThemeRole::AccentFill, kClear = ThemeRole::SurfaceRaised, kBack = ThemeRole::Background,
                     kCard = ThemeRole::Surface;
 constexpr size_t kKept = 40;                               // sums remembered
