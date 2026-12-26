@@ -58,7 +58,7 @@ public:
         input_->setOnSubmit([this](const std::string&) { equals(); });
         input_->setAutofocus(true);
         field(input_);
-        result_ = label("0", 34.0f, kText, 300);
+        result_ = label("0", textSize(TextRole::Display), kText, 300);
         note_ = label("", textSize(TextRole::Body), kDim);
         auto top = std::make_shared<FlexColumn>(Widgets{});
         top->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
